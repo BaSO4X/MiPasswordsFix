@@ -1,0 +1,3 @@
+-dontwarn de.robv.android.xposed.**
+-keep class com.yg.mipasswordsfix.** { *; }
+-keep class de.robv.android.xposed.** { *; }
