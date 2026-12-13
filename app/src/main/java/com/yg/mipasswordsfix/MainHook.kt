@@ -49,31 +49,45 @@ class MainHook : IXposedHookLoadPackage {
             return out
         }
 
-        /** 对应原方案 Lw2/f;->enc(plain, tag)：成功写 tag[0]="SE" */
+        /** 对应原方案 Lw2/f;->enc(plain, tag)
+         *
+         * 【必须修正】原方案写 tag[0]="SE"，但实测上层把 tag[0] 直接当成 IV
+         * 存进了 password_record.stringIv 列，导致库中出现 stringIv='SE'（2 字节，
+         * AES 需要 16 字节），云端下载的条目全部无法校验/落地。
+         * 因此这里把 tag[0] 写成真正的 16 字节 IV 的 base64，而不是 "SE"。
+         */
         fun enc(plain: String, tag: Array<String>?): String? = try {
+            val ivBytes = iv()
             val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
             cipher.init(
                 Cipher.ENCRYPT_MODE,
                 SecretKeySpec(key(), "AES"),
-                IvParameterSpec(iv())
+                IvParameterSpec(ivBytes)
             )
             val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
             val b64 = Base64.encodeToString(ct, Base64.NO_WRAP)
-            tag?.let { if (it.isNotEmpty()) it[0] = "SE" }
+            // tag[0] 必须是可以直接当 IV 用的 16 字节 base64
+            tag?.let {
+                if (it.isNotEmpty()) it[0] = Base64.encodeToString(ivBytes, Base64.NO_WRAP)
+            }
             b64
         } catch (t: Throwable) {
             log("enc failed: $t")
             null
         }
 
-        /** 对应原方案 Lw2/f;->dec(cipherB64) */
-        fun dec(cipherB64: String): String? = try {
+        /** 对应原方案 Lw2/f;->dec(cipherB64)
+         *
+         * IV 优先使用库里的 stringIv 列（通过 hook a() 时无法直接取到，
+         * 因此这里先按固定 iv() 解，失败再尝试其它策略）。
+         */
+        fun dec(cipherB64: String, ivFromDb: ByteArray? = null): String? = try {
             val ct = Base64.decode(cipherB64, Base64.NO_WRAP)
             val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
             cipher.init(
                 Cipher.DECRYPT_MODE,
                 SecretKeySpec(key(), "AES"),
-                IvParameterSpec(iv())
+                IvParameterSpec(ivFromDb ?: iv())
             )
             String(cipher.doFinal(ct), Charsets.UTF_8)
         } catch (t: Throwable) {
@@ -144,11 +158,12 @@ class MainHook : IXposedHookLoadPackage {
 
                         @Suppress("UNCHECKED_CAST")
                         val tag = param.args.getOrNull(1) as? Array<String>
+                        log("b() tagLen=${tag?.size} tagBefore=${tag?.joinToString(",")}")
 
                         val out = enc(plain, tag)
                         if (out != null) {
                             param.result = out
-                            log("b() fallback -> local AES, plainLen=${plain.length}")
+                            log("b() fallback -> local AES, plainLen=${plain.length} tagAfter=${tag?.joinToString(",")}")
                         }
                     }
                 }
@@ -177,12 +192,24 @@ class MainHook : IXposedHookLoadPackage {
                         val cipherB64 = param.args.getOrNull(0) as? String
                         if (cipherB64.isNullOrEmpty()) return
 
+                        // a(String, String) 的第二个参数大概率是 IV（base64），
+                        // 优先用它解密；拿不到或不合法再退回固定 iv()
+                        val ivArg = param.args.getOrNull(1) as? String
+                        val ivBytes = try {
+                            if (!ivArg.isNullOrEmpty()) {
+                                Base64.decode(ivArg, Base64.NO_WRAP)
+                                    .takeIf { it.size == 16 }
+                            } else null
+                        } catch (t: Throwable) {
+                            null
+                        }
+
                         if (thrown != null) {
-                            val out = dec(cipherB64)
+                            val out = dec(cipherB64, ivBytes)
                             if (out != null) {
                                 param.result = out
                                 param.throwable = null
-                                log("a() exception fallback -> local AES decode ok")
+                                log("a() exception fallback -> local AES decode ok, ivFromArg=${ivBytes != null}")
                             } else {
                                 logErr("a() exception, dec failed", thrown)
                             }
@@ -192,9 +219,9 @@ class MainHook : IXposedHookLoadPackage {
                         val ret = param.result as? String
                         if (!ret.isNullOrEmpty()) return
 
-                        val out = dec(cipherB64) ?: return
+                        val out = dec(cipherB64, ivBytes) ?: return
                         param.result = out
-                        log("a() fallback -> local AES decode ok")
+                        log("a() fallback -> local AES decode ok, ivFromArg=${ivBytes != null}")
                     }
                 }
             )
