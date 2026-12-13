@@ -19,8 +19,14 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      # GitHub 的 ubuntu-latest runner 自带 Android SDK，
+      # 不使用 android-actions/setup-android（其 v3 会执行已下线的 `sdkmanager tools` 而失败）
+      - name: Locate Android SDK
+        run: |
+          echo "ANDROID_HOME=$ANDROID_SDK_ROOT"
+          ls "$ANDROID_SDK_ROOT" || true
+          ls "$ANDROID_SDK_ROOT/platforms" || true
+          ls "$ANDROID_SDK_ROOT/build-tools" || true
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -29,24 +35,7 @@ jobs:
         run: gradle wrapper --gradle-version 8.7
 
       - name: Build debug APK
-        run: ./gradlew assembleDebug --stacktrace
-
-      - name: Build release APK (unsigned)
-        run: ./gradlew assembleRelease --stacktrace
-
-      - name: Sign release APK with debug key
-        run: |
-          BT=$ANDROID_HOME/build-tools/34.0.0
-          if [ ! -d "$BT" ]; then BT=$(ls -d $ANDROID_HOME/build-tools/* | tail -1); fi
-          UNSIGNED=$(ls app/build/outputs/apk/release/*-unsigned.apk 2>/dev/null | head -1)
-          if [ -n "$UNSIGNED" ]; then
-            $BT/zipalign -f -p 4 "$UNSIGNED" aligned.apk
-            $BT/apksigner sign --ks ~/.android/debug.keystore \
-              --ks-pass pass:android --key-pass pass:android \
-              --ks-key-alias androiddebugkey \
-              --out app-release-signed.apk aligned.apk || true
-          fi
-          ls -l *.apk 2>/dev/null || true
+        run: ./gradlew assembleDebug --stacktrace --no-daemon
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
@@ -54,12 +43,3 @@ jobs:
           name: mipasswordsfix-debug
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
-
-      - name: Upload signed release APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: mipasswordsfix-release
-          path: |
-            app-release-signed.apk
-            app/build/outputs/apk/release/*.apk
-          if-no-files-found: ignore
