@@ -28,6 +28,9 @@ jobs:
             'platforms;android-37.0' \
             'build-tools;36.0.0'
 
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
       - name: Build debug APK
         run: ./gradlew --console=plain :app:assembleDebug --stacktrace --no-daemon
 
