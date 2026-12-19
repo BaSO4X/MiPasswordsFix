@@ -16,7 +16,10 @@ import io.github.libxposed.api.XposedModule;
 import io.github.libxposed.api.XposedModuleInterface;
 
 /**
- * MIUI Passwords Fix —— libxposed API 102 原生模块。
+ * MIUI Passwords Fix —— libxposed API 102 原生模块（动态适配版）。
+ *
+ * 混淆类名不再硬编码，而是通过 {@link TargetResolver} 用 dex 内的稳定字符串锚点定位。
+ * 兼容 1.1.28（w2.e）与 1.1.45（x2.e），以及后续混淆重排的版本。
  *
  * 一. 本地 AES（对应原方案 Lw2/f）
  *   key() = SHA-256("MIUI_PASSWORDS_SERVICE")  -> 32 字节
@@ -25,17 +28,14 @@ import io.github.libxposed.api.XposedModuleInterface;
  *   dec(cipherB64, ivFromDb) = AES 解密 -> UTF8
  *
  * 二. 回退点
- *   Lw2/e;->b(String, String[]) 的失败分支（g()==false / 返回 null / 异常 / 超时）
- *     统一接管为 enc()。
- *   Lw2/e;->a(String, String) 的空结果 / 异常 / 超时分支统一接管为 dec()。
+ *   w2.e / x2.e 中签名 (String, String[]) -> String 的方法（encode）
+ *   w2.e / x2.e 中签名 (String, String)  -> String 的方法（decode）
  *
  * 三. 消除 isXSpaceUserId 崩溃
  *   XSpaceUserHandle.isXSpaceUserId(int) -> false
  *   XSpaceUserHandle.isXSpaceUserHandle(...) -> false
- *   r2.f.g() / r2.c.g() -> 0 / false
- *
- * 注：tag[0] 写入真正的 16 字节 IV base64（而不是 "SE"），
- *     因为实测上层把 tag[0] 当作 IV 存进了 password_record.stringIv 列。
+ *   miui.cloud.os.MultiuserUtils.isXSpaceUserId(int) -> false（新版实际调用点）
+ *   r2.f / r2.c / s2.a / s2.d 中 g() 等 -> 0 / false（兜底）
  */
 public final class MainHook extends XposedModule {
 
@@ -55,8 +55,13 @@ public final class MainHook extends XposedModule {
         log(Log.INFO, TAG, "package ready: " + param.getPackageName());
         ClassLoader cl = param.getClassLoader();
 
-        hookEncode(cl);
-        hookDecode(cl);
+        TargetResolver.Targets targets = TargetResolver.resolve(cl);
+        if (targets != null) {
+            log(Log.INFO, TAG, "resolved codec class: " + targets.codecClass);
+            hookCodec(cl, targets);
+        } else {
+            log(Log.WARN, TAG, "cannot resolve codec class; AES fallback disabled");
+        }
         hookXSpace(cl);
     }
 
@@ -74,9 +79,6 @@ public final class MainHook extends XposedModule {
                 .digest("MIUI_PASSWORDS_SERVICE".getBytes(StandardCharsets.UTF_8));
     }
 
-    /**
-     * "xiaomi.com" 共 10 字节 + 6 个 0x00 = 16 字节。
-     */
     private static byte[] iv() {
         byte[] out = new byte[16];
         byte[] b = "xiaomi.com".getBytes(StandardCharsets.UTF_8);
@@ -84,10 +86,7 @@ public final class MainHook extends XposedModule {
         return out;
     }
 
-    /**
-     * 对应原方案 Lw2/f;->enc(plain, tag)。
-     * tag[0] 写入 16 字节 IV 的 base64（实测上层把它当 IV 存库）。
-     */
+    /** tag[0] 写入 16 字节 IV 的 base64（上层把它当 IV 存进 stringIv 列）。 */
     private static String enc(String plain, String[] tag) {
         try {
             byte[] ivBytes = iv();
@@ -106,10 +105,6 @@ public final class MainHook extends XposedModule {
         }
     }
 
-    /**
-     * 对应原方案 Lw2/f;->dec(cipherB64)。
-     * IV 优先使用调用方传入的 IV（a() 的第二个参数，若为合法 16 字节），否则用固定 iv()。
-     */
     private static String dec(String cipherB64, byte[] ivFromDb) {
         try {
             byte[] ct = Base64.decode(cipherB64, Base64.NO_WRAP);
@@ -124,78 +119,90 @@ public final class MainHook extends XposedModule {
     }
 
     // ------------------------------------------------------------------
-    // 一. w2.e.b(String, String[]) -> String
+    // encode / decode hook（按签名定位，不看方法名）
     // ------------------------------------------------------------------
 
-    private void hookEncode(ClassLoader cl) {
+    private void hookCodec(ClassLoader cl, TargetResolver.Targets targets) {
         try {
-            Class<?> cls = cl.loadClass("w2.e");
-            Method m = cls.getDeclaredMethod("b", String.class, String[].class);
-            m.setAccessible(true);
+            Class<?> cls = cl.loadClass(targets.codecClass);
+            Method encode = null;
+            Method decode = null;
+            for (Method m : cls.getDeclaredMethods()) {
+                if (encode == null && m.getParameterCount() == 2
+                        && m.getParameterTypes()[0] == String.class
+                        && m.getParameterTypes()[1] == String[].class
+                        && m.getReturnType() == String.class) {
+                    encode = m;
+                } else if (decode == null && m.getParameterCount() == 2
+                        && m.getParameterTypes()[0] == String.class
+                        && m.getParameterTypes()[1] == String.class
+                        && m.getReturnType() == String.class) {
+                    decode = m;
+                }
+            }
+            if (encode != null) hookEncode(encode);
+            else log(Log.WARN, TAG, "encode method not found in " + targets.codecClass);
+            if (decode != null) hookDecode(decode);
+            else log(Log.WARN, TAG, "decode method not found in " + targets.codecClass);
+        } catch (Throwable t) {
+            log(Log.WARN, TAG, "hook codec failed: " + t);
+        }
+    }
 
+    private void hookEncode(Method m) {
+        try {
+            m.setAccessible(true);
             hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
                 Object result;
                 try {
                     result = chain.proceed();
                 } catch (Throwable thrown) {
-                    // 异常分支：原方案回退 enc() 并吞掉异常
                     String plain = (String) chain.getArg(0);
                     String[] tag = (String[]) chain.getArg(1);
                     if (plain != null && !plain.isEmpty()) {
                         String out = enc(plain, tag);
                         if (out != null) {
-                            log(Log.INFO, TAG, "b() exception fallback -> local AES");
+                            log(Log.INFO, TAG, "encode exception fallback -> local AES");
                             return out;
                         }
                     }
                     throw thrown;
                 }
 
-                // 成功（SE 路径返回了密文）就放行
                 if (result instanceof String && !((String) result).isEmpty()) {
                     return result;
                 }
 
-                // g()==false / seEncryptData 返回 null / 超时 都落到这里
                 String plain = (String) chain.getArg(0);
                 if (plain == null || plain.isEmpty()) return result;
 
                 String[] tag = (String[]) chain.getArg(1);
-                log(Log.INFO, TAG, "b() tagLen=" + (tag == null ? -1 : tag.length)
+                log(Log.INFO, TAG, "encode tagLen=" + (tag == null ? -1 : tag.length)
                         + " tagBefore=" + (tag == null ? "null" : String.join(",", tag)));
 
                 String out = enc(plain, tag);
                 if (out != null) {
-                    log(Log.INFO, TAG, "b() fallback -> local AES, plainLen=" + plain.length()
+                    log(Log.INFO, TAG, "encode fallback -> local AES, plainLen=" + plain.length()
                             + " tagAfter=" + (tag == null ? "null" : String.join(",", tag)));
                     return out;
                 }
                 return result;
             });
-
-            log(Log.INFO, TAG, "hooked w2.e.b(String, String[])");
+            log(Log.INFO, TAG, "hooked encode " + m.getDeclaringClass().getName() + "." + m.getName());
         } catch (Throwable t) {
-            log(Log.WARN, TAG, "hook b() failed: " + t);
+            log(Log.WARN, TAG, "hook encode failed: " + t);
         }
     }
 
-    // ------------------------------------------------------------------
-    // 二. w2.e.a(String, String) -> String
-    // ------------------------------------------------------------------
-
-    private void hookDecode(ClassLoader cl) {
+    private void hookDecode(Method m) {
         try {
-            Class<?> cls = cl.loadClass("w2.e");
-            Method m = cls.getDeclaredMethod("a", String.class, String.class);
             m.setAccessible(true);
-
             hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
                 String cipherB64 = (String) chain.getArg(0);
                 if (cipherB64 == null || cipherB64.isEmpty()) {
                     return chain.proceed();
                 }
 
-                // a(String, String) 的第二个参数若是合法 16 字节 base64，则用其作为 IV
                 String ivArg = (String) chain.getArg(1);
                 byte[] ivBytes = null;
                 if (ivArg != null && !ivArg.isEmpty()) {
@@ -203,7 +210,6 @@ public final class MainHook extends XposedModule {
                         byte[] decoded = Base64.decode(ivArg, Base64.NO_WRAP);
                         if (decoded.length == 16) ivBytes = decoded;
                     } catch (Throwable ignored) {
-                        // 不是合法 IV，忽略
                     }
                 }
 
@@ -213,7 +219,7 @@ public final class MainHook extends XposedModule {
                 } catch (Throwable thrown) {
                     String out = dec(cipherB64, ivBytes);
                     if (out != null) {
-                        log(Log.INFO, TAG, "a() exception fallback -> local AES decode ok, ivFromArg="
+                        log(Log.INFO, TAG, "decode exception fallback -> local AES decode ok, ivFromArg="
                                 + (ivBytes != null));
                         return out;
                     }
@@ -226,13 +232,12 @@ public final class MainHook extends XposedModule {
 
                 String out = dec(cipherB64, ivBytes);
                 if (out == null) return result;
-                log(Log.INFO, TAG, "a() fallback -> local AES decode ok, ivFromArg=" + (ivBytes != null));
+                log(Log.INFO, TAG, "decode fallback -> local AES decode ok, ivFromArg=" + (ivBytes != null));
                 return out;
             });
-
-            log(Log.INFO, TAG, "hooked w2.e.a(String, String)");
+            log(Log.INFO, TAG, "hooked decode " + m.getDeclaringClass().getName() + "." + m.getName());
         } catch (Throwable t) {
-            log(Log.WARN, TAG, "hook a() failed: " + t);
+            log(Log.WARN, TAG, "hook decode failed: " + t);
         }
     }
 
@@ -241,7 +246,23 @@ public final class MainHook extends XposedModule {
     // ------------------------------------------------------------------
 
     private void hookXSpace(ClassLoader cl) {
-        // 1) 被调用方 XSpaceUserHandle.isXSpaceUserId(I)Z -> false
+        // 1) 框架方法：miui.cloud.os.MultiuserUtils.isXSpaceUserId(int) -> false
+        //    这是新版（1.1.45）实际调用点，且属于框架层、不会随 APK 混淆变化
+        try {
+            Class<?> cls = cl.loadClass("miui.cloud.os.MultiuserUtils");
+            for (Method m : cls.getDeclaredMethods()) {
+                if ("isXSpaceUserId".equals(m.getName()) && m.getParameterCount() == 1
+                        && m.getParameterTypes()[0] == int.class && m.getReturnType() == boolean.class) {
+                    m.setAccessible(true);
+                    hook(m).intercept(chain -> Boolean.FALSE);
+                    log(Log.INFO, TAG, "hooked MultiuserUtils.isXSpaceUserId -> false");
+                }
+            }
+        } catch (Throwable t) {
+            log(Log.WARN, TAG, "MultiuserUtils hook failed: " + t);
+        }
+
+        // 2) XSpaceUserHandle.isXSpaceUserId(int) -> false
         try {
             Class<?> cls = cl.loadClass("miui.securityspace.XSpaceUserHandle");
             Method m = cls.getDeclaredMethod("isXSpaceUserId", int.class);
@@ -249,10 +270,10 @@ public final class MainHook extends XposedModule {
             hook(m).intercept(chain -> Boolean.FALSE);
             log(Log.INFO, TAG, "hooked XSpaceUserHandle.isXSpaceUserId -> false");
         } catch (Throwable t) {
-            log(Log.WARN, TAG, "isXSpaceUserId absent, skip: " + t);
+            log(Log.WARN, TAG, "XSpaceUserHandle.isXSpaceUserId hook skipped: " + t);
         }
 
-        // 2) 兜底 XSpaceUserHandle.isXSpaceUserHandle(...) -> false
+        // 3) XSpaceUserHandle.isXSpaceUserHandle(...) -> false
         try {
             Class<?> cls = cl.loadClass("miui.securityspace.XSpaceUserHandle");
             int count = 0;
@@ -265,10 +286,12 @@ public final class MainHook extends XposedModule {
             }
             log(Log.INFO, TAG, "hooked XSpaceUserHandle.isXSpaceUserHandle x" + count + " -> false");
         } catch (Throwable t) {
-            log(Log.WARN, TAG, "isXSpaceUserHandle absent, skip: " + t);
+            log(Log.WARN, TAG, "XSpaceUserHandle.isXSpaceUserHandle hook skipped: " + t);
         }
 
-        // 3) 调用方 r2.f.g() 与 r2.c.g() -> 0 / false
+        // 4) 已知历史调用方类兜底：r2.f / r2.c（1.1.28）。
+        //    1.1.45 的调用方 s2.a / s2.d 不再整体改写其 g()/m()（语义是 isInMainSpace，替换会误伤），
+        //    其内部对 MultiuserUtils.isXSpaceUserId 的调用已由上面第 1 步拦截。
         for (String name : new String[]{"r2.f", "r2.c"}) {
             try {
                 Class<?> cls = cl.loadClass(name);
@@ -286,9 +309,9 @@ public final class MainHook extends XposedModule {
                         hooked++;
                     }
                 }
-                log(Log.INFO, TAG, "hooked " + name + ".g() x" + hooked);
+                if (hooked > 0) log(Log.INFO, TAG, "hooked " + name + ".g() x" + hooked);
             } catch (Throwable t) {
-                log(Log.WARN, TAG, name + ".g() absent, skip: " + t);
+                // 旧版类名；1.1.45 已重命名，缺席属正常
             }
         }
     }
