@@ -1,7 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <!-- LSPosed 作用域：只需密码 App 进程 -->
-    <string-array name="xposedscope">
-        <item>com.miui.passwords</item>
-    </string-array>
-</resources>

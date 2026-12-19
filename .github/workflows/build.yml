@@ -7,35 +7,41 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
 
-      # GitHub 的 ubuntu-latest runner 自带 Android SDK，
-      # 不使用 android-actions/setup-android（其 v3 会执行已下线的 `sdkmanager tools` 而失败）
-      - name: Locate Android SDK
+      - name: Install Android SDK platform 37 and build-tools
         run: |
-          echo "ANDROID_HOME=$ANDROID_SDK_ROOT"
-          ls "$ANDROID_SDK_ROOT" || true
-          ls "$ANDROID_SDK_ROOT/platforms" || true
-          ls "$ANDROID_SDK_ROOT/build-tools" || true
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Generate Gradle wrapper
-        run: gradle wrapper --gradle-version 8.7
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            'platforms;android-37.0' \
+            'build-tools;36.0.0'
 
       - name: Build debug APK
-        run: ./gradlew assembleDebug --stacktrace --no-daemon
+        run: ./gradlew --console=plain :app:assembleDebug --stacktrace --no-daemon
+
+      - name: Verify module metadata inside APK
+        run: |
+          apk=$(ls app/build/outputs/apk/debug/*.apk | head -1)
+          echo "APK: $apk"
+          unzip -l "$apk" | grep -E 'META-INF/xposed/(module.prop|scope.list|java_init.list)'
+          echo '--- module.prop ---'
+          unzip -p "$apk" META-INF/xposed/module.prop
+          echo '--- scope.list ---'
+          unzip -p "$apk" META-INF/xposed/scope.list
+          echo '--- java_init.list ---'
+          unzip -p "$apk" META-INF/xposed/java_init.list
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4

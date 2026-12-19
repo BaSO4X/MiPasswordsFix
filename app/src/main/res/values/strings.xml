@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="module_description">OS4 密码管理无法保存密码修复：Lw2/e 编解码失败分支回退本地 AES，并消除 XSpaceUserHandle 崩溃</string>
+</resources>

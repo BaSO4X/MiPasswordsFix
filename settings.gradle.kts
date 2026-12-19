@@ -13,8 +13,6 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
-        // XposedBridge API 82，LSPosed 102 向后兼容
-        maven("https://api.xposed.info/")
     }
 }
 
