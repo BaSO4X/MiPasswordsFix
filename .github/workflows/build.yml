@@ -31,13 +31,27 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
 
-      - name: Build debug APK
-        run: ./gradlew --console=plain :app:assembleDebug --stacktrace --no-daemon
+      - name: Build release APK
+        run: ./gradlew --console=plain :app:assembleRelease --stacktrace --no-daemon
+
+      - name: Sign release APK
+        run: |
+          set -e
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          unsigned=$(ls app/build/outputs/apk/release/*-unsigned.apk | head -1)
+          echo "unsigned: $unsigned"
+          "$bt/zipalign" -f -p 4 "$unsigned" aligned.apk
+          "$bt/apksigner" sign \
+            --ks "$HOME/.android/debug.keystore" \
+            --ks-pass pass:android --key-pass pass:android \
+            --ks-key-alias androiddebugkey \
+            --v4-signing-enabled false \
+            --out MiPasswordsFix-release.apk aligned.apk
+          ls -l MiPasswordsFix-release.apk
 
       - name: Verify module metadata inside APK
         run: |
-          apk=$(ls app/build/outputs/apk/debug/*.apk | head -1)
-          echo "APK: $apk"
+          apk=MiPasswordsFix-release.apk
           unzip -l "$apk" | grep -E 'META-INF/xposed/(module.prop|scope.list|java_init.list)'
           echo '--- module.prop ---'
           unzip -p "$apk" META-INF/xposed/module.prop
@@ -46,9 +60,9 @@ jobs:
           echo '--- java_init.list ---'
           unzip -p "$apk" META-INF/xposed/java_init.list
 
-      - name: Upload debug APK
+      - name: Upload release APK
         uses: actions/upload-artifact@v4
         with:
-          name: mipasswordsfix-debug
-          path: app/build/outputs/apk/debug/*.apk
+          name: mipasswordsfix-release
+          path: MiPasswordsFix-release.apk
           if-no-files-found: error
