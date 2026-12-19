@@ -4,7 +4,7 @@
     <application
         android:allowBackup="false"
         android:hasCode="true"
-        android:label="MIUI Passwords Fix"
+        android:label="HyperOS Passwords Fix"
         android:supportsRtl="true" />
 
 </manifest>
