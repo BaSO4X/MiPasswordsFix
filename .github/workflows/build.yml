@@ -38,11 +38,19 @@ jobs:
         run: |
           set -e
           bt="$ANDROID_HOME/build-tools/36.0.0"
+          ks="$HOME/.android/debug.keystore"
+          if [ ! -f "$ks" ]; then
+            mkdir -p "$HOME/.android"
+            keytool -genkey -v -keystore "$ks" \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
           unsigned=$(ls app/build/outputs/apk/release/*-unsigned.apk | head -1)
           echo "unsigned: $unsigned"
           "$bt/zipalign" -f -p 4 "$unsigned" aligned.apk
           "$bt/apksigner" sign \
-            --ks "$HOME/.android/debug.keystore" \
+            --ks "$ks" \
             --ks-pass pass:android --key-pass pass:android \
             --ks-key-alias androiddebugkey \
             --v4-signing-enabled false \
